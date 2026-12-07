@@ -1,0 +1,48 @@
+Header
+  - name := Ray_collector
+/*
+  Active object that waits for all Ray_workers and writes the PPM image.
+*/
+  - include := `#include <stdio.h>`;
+
+Inherit
+  - parent_clone:Clone := Clone
+
+Private
+
+  + remaining:Int
+  + buf:Pointer
+  + w:Int
+  + h:Int
+  + out_path:String_alias
+
+Public
+
+  - new:Self <- clone
+
+  - init (count, width, height:Int) buf b:Pointer path p:String <-
+  ( remaining := count
+    w := width
+    h := height
+    buf := b
+    out_path := p.to_string_alias
+  )
+
+  - done <-
+  ( + f:Pointer
+    + p_ext:C_array Char
+    + b_ptr:Pointer
+    + total, lw, lh:Int
+    remaining := remaining - 1
+    if (remaining = 0) then {
+      p_ext := out_path.to_external
+      b_ptr := buf
+      lw := w
+      lh := h
+      total := lw * lh * 3
+      f := `fopen(@p_ext, "wb")`:(Pointer)
+      if (f != NULL) then {
+        `fprintf((FILE*)@f, "P6\n%d %d\n255\n", (int)@lw, (int)@lh); fwrite(@b_ptr, 1, @total, (FILE*)@f); fclose((FILE*)@f)`
+      }
+    }
+  )

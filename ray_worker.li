@@ -1,0 +1,114 @@
+Header
+  - name := Ray_worker
+/*
+  Hyper-optimized active object worker for parallel 3D raytracing (-cop).
+  Uses float32, 5-mul pow32, and -ffast-math + -march=native for AVX2 vectorization.
+*/
+  - include := `
+#include <math.h>
+#include <stdint.h>
+
+static void lray_render_slice(int y_start, int y_end, int w, int h, uint8_t *buf) {
+  const float inv_w = 1.0f / (float)w;
+  const float inv_h = 1.0f / (float)h;
+  const float aspect = (float)w * inv_h;
+  const float ox = 0.0f, oy = 0.5f, oz = 2.5f;
+  const float lx = 0.37139067f, ly = 0.74278135f, lz = 0.55708601f;
+
+  static const float sx[4] = { 0.0f, -1.3f, 1.3f, 0.0f };
+  static const float sy[4] = { 0.0f,  0.2f, 0.2f, -100.8f };
+  static const float sz[4] = { -1.0f, -1.5f, -1.5f, -1.0f };
+  static const float sr2[4] = { 0.64f, 0.36f, 0.36f, 10000.0f };
+  static const float cr[4] = { 0.9f, 0.25f, 0.25f, 0.85f };
+  static const float cg[4] = { 0.25f, 0.85f, 0.45f, 0.85f };
+  static const float cb[4] = { 0.25f, 0.4f, 0.95f, 0.85f };
+
+  for (int py = y_start; py <= y_end; py++) {
+    uint8_t *row = buf + (size_t)py * (size_t)w * 3;
+    const float v = (0.5f - (float)py * inv_h) * 2.0f;
+    for (int px = 0; px < w; px++) {
+      const float u = ((float)px * inv_w - 0.5f) * aspect * 2.0f;
+      float dx = u, dy = v, dz = -1.8f;
+      const float inv_len = 1.0f / sqrtf(dx*dx + dy*dy + dz*dz);
+      dx *= inv_len; dy *= inv_len; dz *= inv_len;
+
+      float t_min = 1e6f;
+      int hit_idx = -1;
+
+      for (int i = 0; i < 4; i++) {
+        const float ocx = ox - sx[i];
+        const float ocy = oy - sy[i];
+        const float ocz = oz - sz[i];
+        const float b = 2.0f * (ocx*dx + ocy*dy + ocz*dz);
+        const float c = ocx*ocx + ocy*ocy + ocz*ocz - sr2[i];
+        const float disc = b*b - 4.0f*c;
+        if (disc > 0.0f) {
+          const float t = (-b - sqrtf(disc)) * 0.5f;
+          if (t > 0.001f && t < t_min) {
+            t_min = t;
+            hit_idx = i;
+          }
+        }
+      }
+
+      float r_col, g_col, b_col;
+      if (hit_idx < 0) {
+        const float t = 0.5f * (dy + 1.0f);
+        r_col = (1.0f - t) + t * 0.4f;
+        g_col = (1.0f - t) + t * 0.7f;
+        b_col = (1.0f - t) + t * 1.0f;
+      } else {
+        const float hx = ox + dx * t_min;
+        const float hy = oy + dy * t_min;
+        const float hz = oz + dz * t_min;
+        if (hit_idx == 3) {
+          const int chk = ((int)floorf(hx) + (int)floorf(hz)) & 1;
+          if (chk == 0) { r_col = 0.85f; g_col = 0.85f; b_col = 0.85f; }
+          else { r_col = 0.2f; g_col = 0.2f; b_col = 0.25f; }
+        } else {
+          r_col = cr[hit_idx]; g_col = cg[hit_idx]; b_col = cb[hit_idx];
+        }
+        float nx = hx - sx[hit_idx];
+        float ny = hy - sy[hit_idx];
+        float nz = hz - sz[hit_idx];
+        const float n_inv = 1.0f / sqrtf(nx*nx + ny*ny + nz*nz);
+        nx *= n_inv; ny *= n_inv; nz *= n_inv;
+
+        float diff = nx*lx + ny*ly + nz*lz;
+        if (diff < 0.05f) diff = 0.05f;
+        const float dot = dx*nx + dy*ny + dz*nz;
+        const float rx = dx - 2.0f * dot * nx;
+        const float ry = dy - 2.0f * dot * ny;
+        const float rz = dz - 2.0f * dot * nz;
+        float s = rx*lx + ry*ly + rz*lz;
+        if (s < 0.0f) s = 0.0f;
+        // s^32 in 5 multiplications instead of powf()
+        float s2 = s * s;
+        float s4 = s2 * s2;
+        float s8 = s4 * s4;
+        float s16 = s8 * s8;
+        float spec = s16 * s16 * 0.6f;
+
+        r_col = r_col * diff + spec; if (r_col > 1.0f) r_col = 1.0f;
+        g_col = g_col * diff + spec; if (g_col > 1.0f) g_col = 1.0f;
+        b_col = b_col * diff + spec; if (b_col > 1.0f) b_col = 1.0f;
+      }
+      row[px * 3 + 0] = (uint8_t)(r_col * 255.0f);
+      row[px * 3 + 1] = (uint8_t)(g_col * 255.0f);
+      row[px * 3 + 2] = (uint8_t)(b_col * 255.0f);
+    }
+  }
+}
+`;
+
+Inherit
+  - parent_clone:Clone := Clone
+
+Public
+
+  - new:Self <- clone
+
+  - render_rows (y_start, y_end, w, h:Int) in buf_ptr:Pointer reply c:Ray_collector <-
+  ( `lray_render_slice((int)@y_start, (int)@y_end, (int)@w, (int)@h, (uint8_t*)@buf_ptr)`
+    c.done
+  )

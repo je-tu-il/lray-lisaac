@@ -1,0 +1,30 @@
+Header
+  + name := Lray
+/*
+  lray - Ultra-fast parallel 3D Raytracer in LisaacOmega (-cop).
+  Renders a 1920x1080 Full HD scene across 8 active workers.
+*/
+Insert
+  - parent_system_io:System_io := System_io
+
+Public
+
+  - main <-
+  ( + w, h, workers, slice, y0, y1:Int
+    + buf:Pointer
+    + col:Ray_collector
+    + rw:Ray_worker
+    w := 1920
+    h := 1080
+    workers := 8
+    buf := `malloc((size_t)(@w * @h * 3))`:(Pointer)
+    col := Ray_collector.new
+    col.init (workers, w, h) buf buf path "render.ppm"
+    slice := h / workers
+    from 0 to (workers - 1) do { k:Int
+      y0 := k * slice
+      if (k = workers - 1) then { y1 := h - 1; } else { y1 := (k + 1) * slice - 1; }
+      rw := Ray_worker.new
+      rw.render_rows (y0, y1, w, h) in buf reply col
+    }
+  )
